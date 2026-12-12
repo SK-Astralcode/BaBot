@@ -133,9 +133,10 @@ float gyroYOffsetDegS = 0.0f;
 float pidIntegral     = 0.0f;
 float currentRpm      = 0.0f;
 
-bool motorsArmed   = true;
-bool robotFallen   = false;
-bool mpuReady      = false;
+bool motorsArmed      = true;
+bool robotFallen      = false;
+bool mpuReady         = false;
+bool telemetryEnabled = false; // Default OFF so Serial input is clean; toggle with 'v'
 
 // Stepper ISR state (shared with 20 kHz hardware timer)
 volatile bool     isrMotorActive   = false;
@@ -352,19 +353,18 @@ void printHelp() {
     Serial.println("  z      : Zero target angle to current Kalman angle");
     Serial.println("  c      : Re-calibrate gyro bias (hold still)");
     Serial.println("  s      : Toggle motor arm/stop");
+    Serial.println("  v      : Toggle continuous telemetry logging ON/OFF");
     Serial.println("  h      : Print this help");
-    Serial.printf("Current: Kp=%.3f Ki=%.3f Kd=%.3f Target=%.2f deg Armed=%s\n\n",
-                  kp, ki, kd, targetAngle, motorsArmed ? "YES" : "NO");
+    Serial.printf("Current: Kp=%.3f Ki=%.3f Kd=%.3f Target=%.2f deg Angle=%.2f deg Armed=%s Log=%s\n\n",
+                  kp, ki, kd, targetAngle, kalman.angle,
+                  motorsArmed ? "YES" : "NO", telemetryEnabled ? "ON" : "OFF");
 }
 
 void handleSerial() {
     static String cmdBuf;
     while (Serial.available() > 0) {
         char ch = static_cast<char>(Serial.read());
-        if (ch == '\r') {
-            continue;
-        }
-        if (ch == '\n') {
+        if (ch == '\n' || ch == '\r') {
             cmdBuf.trim();
             if (cmdBuf.length() > 0) {
                 const char key = tolower(cmdBuf.charAt(0));
@@ -404,6 +404,10 @@ void handleSerial() {
                             pidIntegral = 0.0f;
                         }
                         Serial.printf("[SAFETY] Motors %s\n", motorsArmed ? "ARMED" : "STOPPED");
+                        break;
+                    case 'v':
+                        telemetryEnabled = !telemetryEnabled;
+                        Serial.printf("[LOG] Continuous telemetry %s\n", telemetryEnabled ? "ON" : "OFF");
                         break;
                     case 'h':
                         printHelp();
@@ -515,7 +519,7 @@ void loop() {
     }
 
     const uint32_t nowMs = millis();
-    if (nowMs - lastTelemetryMs >= TELEMETRY_MS) {
+    if (telemetryEnabled && (nowMs - lastTelemetryMs >= TELEMETRY_MS)) {
         lastTelemetryMs = nowMs;
         Serial.printf("Ang:%6.2f | Acc:%6.2f | GyroY:%6.2f | Err:%6.2f | RPM:%6.2f | %s\n",
                       filteredAngle, accelAngleDeg, kalman.rate, error, currentRpm,
