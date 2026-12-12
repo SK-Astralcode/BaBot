@@ -18,7 +18,7 @@ constexpr uint8_t M2_DIR_PIN  = 22;
 // Hardware & Motor Configuration
 // ============================================================================
 constexpr uint16_t BASE_STEPS_PER_REV = 200;   // 1.8 deg/step stepper motor
-constexpr uint8_t  MICROSTEPPING      = 1;     // MS1/MS2/MS3 unpowered (LOW) -> 1x Full Step
+constexpr uint8_t  MICROSTEPPING      = 16;     // MS1/MS2/MS3 powered (HIGH) -> 1/16 Full Step
                                                // Change to 16 if MS1/MS2/MS3 are pulled HIGH
 constexpr uint32_t STEPS_PER_REV      = BASE_STEPS_PER_REV * MICROSTEPPING;
 
