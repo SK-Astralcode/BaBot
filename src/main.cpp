@@ -3,11 +3,11 @@
 // ============================================================================
 // Pin Definitions
 // ============================================================================
-constexpr uint8_t M1_STEP_PIN = 18;
-constexpr uint8_t M1_DIR_PIN  = 19;
+constexpr uint8_t M1_STEP_PIN = 19;
+constexpr uint8_t M1_DIR_PIN  = 18;
 
-constexpr uint8_t M3_STEP_PIN = 22;
-constexpr uint8_t M3_DIR_PIN  = 23;
+constexpr uint8_t M3_STEP_PIN = 23;
+constexpr uint8_t M3_DIR_PIN  = 22;
 
 // ============================================================================
 // Stepper Configuration
