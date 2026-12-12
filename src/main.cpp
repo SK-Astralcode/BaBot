@@ -1,380 +1,524 @@
 #include <Arduino.h>
+#include <Wire.h>
+#include <math.h>
 
 // ============================================================================
-// Pin Definitions
+// Pin Definitions (from .workspace/connection.md)
 // ============================================================================
+constexpr uint8_t I2C_SDA_PIN = 33;
+constexpr uint8_t I2C_SCL_PIN = 32;
+
 constexpr uint8_t M1_STEP_PIN = 19;
 constexpr uint8_t M1_DIR_PIN  = 18;
 
-constexpr uint8_t M3_STEP_PIN = 23;
-constexpr uint8_t M3_DIR_PIN  = 22;
+constexpr uint8_t M2_STEP_PIN = 23;
+constexpr uint8_t M2_DIR_PIN  = 22;
 
 // ============================================================================
-// Stepper Configuration
+// Hardware & Motor Configuration
 // ============================================================================
-constexpr uint16_t BASE_STEPS_PER_REV = 200; // Standard 1.8 deg/step motor
-constexpr uint8_t  STEP_PULSE_US      = 5;   // Safe for A4988, DRV8825, TMC, TB6600
-constexpr float    MIN_RPM            = 5.0f;
-constexpr float    MAX_RPM            = 600.0f;
-constexpr float    RPM_STEP_COARSE    = 10.0f;
-constexpr float    RPM_STEP_FINE      = 1.0f;
+constexpr uint16_t BASE_STEPS_PER_REV = 200;   // 1.8 deg/step stepper motor
+constexpr uint8_t  MICROSTEPPING      = 1;     // MS1/MS2/MS3 unpowered (LOW) -> 1x Full Step
+                                               // Change to 16 if MS1/MS2/MS3 are pulled HIGH
+constexpr uint32_t STEPS_PER_REV      = BASE_STEPS_PER_REV * MICROSTEPPING;
 
-const uint8_t MICROSTEP_MODES[] = {1, 2, 4, 8, 16};
-constexpr size_t NUM_MICROSTEP_MODES = sizeof(MICROSTEP_MODES) / sizeof(MICROSTEP_MODES[0]);
+constexpr float    MAX_RPM            = 60.0f; // Current motor speed cap (RPM)
+constexpr float    MIN_ACTIVE_RPM     = 0.5f;  // Deadband below which motors hold still
+constexpr uint8_t  STEP_PULSE_US      = 5;     // Step pulse width (us) for A4988/DRV8825
+
+// Complementary motor direction:
+// M1 forward = HIGH, M2 forward = LOW (complement of M1 due to mirrored mounting/wiring).
+// Flip INVERT_DRIVE_DIRECTION if the robot drives away from a lean instead of into it.
+constexpr uint8_t  M1_FORWARD_LEVEL       = HIGH;
+constexpr uint8_t  M2_FORWARD_LEVEL       = (M1_FORWARD_LEVEL == HIGH) ? LOW : HIGH;
+constexpr bool     INVERT_DRIVE_DIRECTION = false;
 
 // ============================================================================
-// Motor State
+// MPU6500 Configuration (WHO_AM_I = 0x70 @ 0x68)
 // ============================================================================
-struct StepperMotor {
-    const char* name;
-    uint8_t stepPin;
-    uint8_t dirPin;
-    bool enabled;
-    bool dirCW;
-    float rpm;
-    uint32_t stepIntervalUs;
-    uint32_t lastStepUs;
-    uint32_t stepCount;
+constexpr uint8_t  MPU_ADDR             = 0x68;
+constexpr uint32_t I2C_CLOCK_HZ         = 400000;
+
+// Registers
+constexpr uint8_t  MPU_REG_SMPLRT_DIV   = 0x19;
+constexpr uint8_t  MPU_REG_CONFIG       = 0x1A;
+constexpr uint8_t  MPU_REG_GYRO_CONFIG  = 0x1B;
+constexpr uint8_t  MPU_REG_ACCEL_CONFIG = 0x1C;
+constexpr uint8_t  MPU_REG_ACCEL_XOUT_H = 0x3B;
+constexpr uint8_t  MPU_REG_PWR_MGMT_1   = 0x6B;
+constexpr uint8_t  MPU_REG_WHO_AM_I     = 0x75;
+
+// Scales: Accel +-2g (16384 LSB/g), Gyro +-500 deg/s (65.5 LSB/(deg/s))
+constexpr float    ACCEL_SCALE_LSB_PER_G   = 16384.0f;
+constexpr float    GYRO_SCALE_LSB_PER_DEGS = 65.5f;
+
+// Axis orientation:
+// Accel 1st column (ax) = forward/backward face axis, 3rd column (az) = vertical (gravity)
+// Gyro  2nd column (gy) = pitch tilt rate (deg/s)
+// Flip ACCEL_PITCH_SIGN or GYRO_PITCH_SIGN (-1) if angle and gyro rate have opposite signs.
+constexpr int8_t   ACCEL_PITCH_SIGN = 1;
+constexpr int8_t   GYRO_PITCH_SIGN  = 1;
+
+// ============================================================================
+// Control Loop, Kalman Filter & PID Configuration
+// ============================================================================
+constexpr uint32_t LOOP_INTERVAL_US   = 5000;  // 200 Hz control loop
+constexpr uint32_t TELEMETRY_MS       = 100;   // 10 Hz Serial telemetry
+constexpr float    FALL_ANGLE_DEG     = 45.0f; // Safety cutoff tilt angle
+constexpr float    REARM_ANGLE_DEG    = 5.0f;  // Must be within +-5 deg to auto-rearm
+
+// Default PID gains (tune via Serial: p<val>, i<val>, d<val>, t<val>)
+float kp          = 3.0f;
+float ki          = 0.0f;
+float kd          = 0.12f;
+float targetAngle = 0.0f; // Upright setpoint (deg); press 'z' while holding upright to zero
+
+// ============================================================================
+// 1D Kalman Filter (Angle + Gyro Bias)
+// ============================================================================
+struct KalmanFilter {
+    float qAngle   = 0.001f;
+    float qBias    = 0.003f;
+    float rMeasure = 0.03f;
+
+    float angle = 0.0f;
+    float bias  = 0.0f;
+    float rate  = 0.0f;
+    float P[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+    void reset(float initialAngle) {
+        angle = initialAngle;
+        bias  = 0.0f;
+        rate  = 0.0f;
+        P[0][0] = P[0][1] = P[1][0] = P[1][1] = 0.0f;
+    }
+
+    float update(float newAngle, float newRate, float dt) {
+        // Predict
+        rate = newRate - bias;
+        angle += dt * rate;
+
+        P[0][0] += dt * (dt * P[1][1] - P[0][1] - P[1][0] + qAngle);
+        P[0][1] -= dt * P[1][1];
+        P[1][0] -= dt * P[1][1];
+        P[1][1] += qBias * dt;
+
+        // Innovation
+        const float S = P[0][0] + rMeasure;
+        const float K0 = P[0][0] / S;
+        const float K1 = P[1][0] / S;
+        const float y = newAngle - angle;
+
+        // Update state
+        angle += K0 * y;
+        bias  += K1 * y;
+
+        // Update covariance
+        const float p00Temp = P[0][0];
+        const float p01Temp = P[0][1];
+        P[0][0] -= K0 * p00Temp;
+        P[0][1] -= K0 * p01Temp;
+        P[1][0] -= K1 * p00Temp;
+        P[1][1] -= K1 * p01Temp;
+
+        return angle;
+    }
 };
 
-enum ControlTarget {
-    TARGET_M1 = 1,
-    TARGET_M3 = 2,
-    TARGET_BOTH = 3
-};
+// ============================================================================
+// Global State
+// ============================================================================
+KalmanFilter kalman;
+float gyroYOffsetDegS = 0.0f;
+float pidIntegral     = 0.0f;
+float currentRpm      = 0.0f;
 
-StepperMotor motor1 = {"M1", M1_STEP_PIN, M1_DIR_PIN, false, true, 60.0f, 0, 0, 0};
-StepperMotor motor3 = {"M3", M3_STEP_PIN, M3_DIR_PIN, false, true, 60.0f, 0, 0, 0};
+bool motorsArmed   = true;
+bool robotFallen   = false;
+bool mpuReady      = false;
 
-ControlTarget activeTarget = TARGET_BOTH;
-size_t microstepIdx = 0; // Starts at 1x (full step)
+// Stepper ISR state (shared with 20 kHz hardware timer)
+volatile bool     isrMotorActive   = false;
+volatile uint8_t  isrM1Dir         = M1_FORWARD_LEVEL;
+volatile uint8_t  isrM2Dir         = M2_FORWARD_LEVEL;
+volatile uint32_t isrStepPeriodTicks = 0; // In 50 us ticks (20 kHz ISR)
+volatile uint32_t isrTickCounter   = 0;
 
-// ANSI Escape sequence parser state (handles both standalone ESC and Arrow keys)
-enum EscState {
-    ESC_IDLE,
-    ESC_RECEIVED,
-    ESC_BRACKET
-};
-EscState escState = ESC_IDLE;
-uint32_t escTimestampMs = 0;
-constexpr uint32_t ESC_TIMEOUT_MS = 20;
+hw_timer_t* stepTimer = nullptr;
+portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
+
+constexpr uint32_t STEP_ISR_FREQ_HZ = 20000; // 50 us tick resolution
 
 // ============================================================================
-// Helpers
+// Stepper Timer ISR (20 kHz)
 // ============================================================================
-uint32_t computeStepIntervalUs(float rpm) {
-    uint32_t stepsPerRev = BASE_STEPS_PER_REV * MICROSTEP_MODES[microstepIdx];
-    float stepsPerSec = (rpm * static_cast<float>(stepsPerRev)) / 60.0f;
-    if (stepsPerSec < 1.0f) {
-        stepsPerSec = 1.0f;
-    }
-    return static_cast<uint32_t>(1000000.0f / stepsPerSec);
-}
-
-void updateMotorTiming(StepperMotor& m) {
-    m.stepIntervalUs = computeStepIntervalUs(m.rpm);
-}
-
-void applyDirection(StepperMotor& m) {
-    digitalWrite(m.dirPin, m.dirCW ? HIGH : LOW);
-    delayMicroseconds(5); // DIR setup time before next STEP
-}
-
-void stopAllMotors() {
-    motor1.enabled = false;
-    motor3.enabled = false;
-    Serial.println("\n[EMERGENCY STOP] Both motors STOPPED.");
-}
-
-void adjustRpm(StepperMotor& m, float delta) {
-    m.rpm = constrain(m.rpm + delta, MIN_RPM, MAX_RPM);
-    updateMotorTiming(m);
-}
-
-void applyRpmDelta(float delta) {
-    if (activeTarget == TARGET_M1 || activeTarget == TARGET_BOTH) {
-        adjustRpm(motor1, delta);
-    }
-    if (activeTarget == TARGET_M3 || activeTarget == TARGET_BOTH) {
-        adjustRpm(motor3, delta);
-    }
-}
-
-void setDirection(bool cw) {
-    if (activeTarget == TARGET_M1 || activeTarget == TARGET_BOTH) {
-        motor1.dirCW = cw;
-        applyDirection(motor1);
-    }
-    if (activeTarget == TARGET_M3 || activeTarget == TARGET_BOTH) {
-        motor3.dirCW = cw;
-        applyDirection(motor3);
-    }
-}
-
-void toggleDirection() {
-    if (activeTarget == TARGET_M1 || activeTarget == TARGET_BOTH) {
-        motor1.dirCW = !motor1.dirCW;
-        applyDirection(motor1);
-    }
-    if (activeTarget == TARGET_M3 || activeTarget == TARGET_BOTH) {
-        motor3.dirCW = !motor3.dirCW;
-        applyDirection(motor3);
-    }
-}
-
-void printStatus() {
-    const char* targetStr = (activeTarget == TARGET_M1)   ? "M1 ONLY" :
-                            (activeTarget == TARGET_M3)   ? "M3 ONLY" : "BOTH (M1+M3)";
-    Serial.println("------------------------------------------------------------");
-    Serial.printf("Target: %-12s | Microstep: 1/%u (%u steps/rev)\n",
-                  targetStr,
-                  MICROSTEP_MODES[microstepIdx],
-                  BASE_STEPS_PER_REV * MICROSTEP_MODES[microstepIdx]);
-    Serial.printf("M1 (STEP 18, DIR 19): %-4s | Dir: %-3s | RPM: %5.1f | Steps: %lu\n",
-                  motor1.enabled ? "RUN" : "STOP",
-                  motor1.dirCW ? "CW" : "CCW",
-                  motor1.rpm,
-                  static_cast<unsigned long>(motor1.stepCount));
-    Serial.printf("M3 (STEP 22, DIR 23): %-4s | Dir: %-3s | RPM: %5.1f | Steps: %lu\n",
-                  motor3.enabled ? "RUN" : "STOP",
-                  motor3.dirCW ? "CW" : "CCW",
-                  motor3.rpm,
-                  static_cast<unsigned long>(motor3.stepCount));
-    Serial.println("------------------------------------------------------------");
-}
-
-void printHelp() {
-    Serial.println("\n=== Dual Stepper Real-World Test Controller ===");
-    Serial.println("Motor Selection (Single & Doubly):");
-    Serial.println("  1         : Run/Select Motor 1 ONLY (STEP=18, DIR=19)");
-    Serial.println("  2 or 3    : Run/Select Motor 3 ONLY (STEP=22, DIR=23)");
-    Serial.println("  b         : Run/Select BOTH Motors (Doubly)");
-    Serial.println("  SPACE     : Start / Pause active target motor(s)");
-    Serial.println("  ESC / s   : EMERGENCY STOP both motors");
-    Serial.println("Speed (RPM):");
-    Serial.println("  + or UP   : Increase RPM (+10)");
-    Serial.println("  - or DOWN : Decrease RPM (-10)");
-    Serial.println("  ] / [     : Fine RPM +1 / -1");
-    Serial.println("Direction & Config:");
-    Serial.println("  d / RIGHT : Toggle direction (CW <-> CCW) on active target");
-    Serial.println("  f / r     : Set Forward (CW) / Reverse (CCW) on active target");
-    Serial.println("  i         : Invert M3 direction relative to M1 (differential mode)");
-    Serial.println("  m         : Cycle microstepping (1x, 2x, 4x, 8x, 16x)");
-    Serial.println("  h or ?    : Show this help & status");
-    printStatus();
-}
-
-void handleCommand(char c) {
-    switch (c) {
-        case '1':
-            activeTarget = TARGET_M1;
-            motor1.enabled = true;
-            motor3.enabled = false;
-            printStatus();
-            break;
-
-        case '2':
-        case '3':
-            activeTarget = TARGET_M3;
-            motor1.enabled = false;
-            motor3.enabled = true;
-            printStatus();
-            break;
-
-        case 'b':
-        case 'B':
-            activeTarget = TARGET_BOTH;
-            motor1.enabled = true;
-            motor3.enabled = true;
-            printStatus();
-            break;
-
-        case ' ': {
-            bool anyRunning = (activeTarget == TARGET_M1 && motor1.enabled) ||
-                              (activeTarget == TARGET_M3 && motor3.enabled) ||
-                              (activeTarget == TARGET_BOTH && (motor1.enabled || motor3.enabled));
-            bool nextState = !anyRunning;
-            if (activeTarget == TARGET_M1 || activeTarget == TARGET_BOTH) {
-                motor1.enabled = nextState;
-            }
-            if (activeTarget == TARGET_M3 || activeTarget == TARGET_BOTH) {
-                motor3.enabled = nextState;
-            }
-            printStatus();
-            break;
-        }
-
-        case 's':
-        case 'S':
-            stopAllMotors();
-            printStatus();
-            break;
-
-        case '+':
-        case '=':
-            applyRpmDelta(RPM_STEP_COARSE);
-            printStatus();
-            break;
-
-        case '-':
-        case '_':
-            applyRpmDelta(-RPM_STEP_COARSE);
-            printStatus();
-            break;
-
-        case ']':
-            applyRpmDelta(RPM_STEP_FINE);
-            printStatus();
-            break;
-
-        case '[':
-            applyRpmDelta(-RPM_STEP_FINE);
-            printStatus();
-            break;
-
-        case 'd':
-        case 'D':
-            toggleDirection();
-            printStatus();
-            break;
-
-        case 'f':
-        case 'F':
-            setDirection(true);
-            printStatus();
-            break;
-
-        case 'r':
-        case 'R':
-            setDirection(false);
-            printStatus();
-            break;
-
-        case 'i':
-        case 'I':
-            motor3.dirCW = !motor1.dirCW;
-            applyDirection(motor3);
-            Serial.println("[INFO] M3 direction inverted relative to M1.");
-            printStatus();
-            break;
-
-        case 'm':
-        case 'M':
-            microstepIdx = (microstepIdx + 1) % NUM_MICROSTEP_MODES;
-            updateMotorTiming(motor1);
-            updateMotorTiming(motor3);
-            printStatus();
-            break;
-
-        case 'h':
-        case 'H':
-        case '?':
-            printHelp();
-            break;
-
-        case '\r':
-        case '\n':
-            break;
-
-        default:
-            break;
-    }
-}
-
-void processSerialInput() {
-    // If standalone ESC was pressed and no '[' followed within timeout, trigger Emergency Stop
-    if (escState == ESC_RECEIVED && (millis() - escTimestampMs) >= ESC_TIMEOUT_MS) {
-        escState = ESC_IDLE;
-        stopAllMotors();
-        printStatus();
-    }
-
-    while (Serial.available() > 0) {
-        uint8_t byteIn = static_cast<uint8_t>(Serial.read());
-
-        if (escState == ESC_IDLE) {
-            if (byteIn == 0x1B) { // ESC
-                escState = ESC_RECEIVED;
-                escTimestampMs = millis();
-            } else {
-                handleCommand(static_cast<char>(byteIn));
-            }
-        } else if (escState == ESC_RECEIVED) {
-            if (byteIn == '[') {
-                escState = ESC_BRACKET;
-            } else {
-                // Standalone ESC followed by another key
-                escState = ESC_IDLE;
-                stopAllMotors();
-                printStatus();
-                handleCommand(static_cast<char>(byteIn));
-            }
-        } else if (escState == ESC_BRACKET) {
-            escState = ESC_IDLE;
-            switch (byteIn) {
-                case 'A': // Up Arrow -> Increase RPM
-                    applyRpmDelta(RPM_STEP_COARSE);
-                    printStatus();
-                    break;
-                case 'B': // Down Arrow -> Decrease RPM
-                    applyRpmDelta(-RPM_STEP_COARSE);
-                    printStatus();
-                    break;
-                case 'C': // Right Arrow -> Toggle Direction
-                    toggleDirection();
-                    printStatus();
-                    break;
-                case 'D': // Left Arrow -> Toggle Direction
-                    toggleDirection();
-                    printStatus();
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
-}
-
-void stepMotorIfDue(StepperMotor& m, uint32_t nowUs) {
-    if (!m.enabled) {
+void IRAM_ATTR onStepTimer() {
+    if (!isrMotorActive || isrStepPeriodTicks == 0) {
+        isrTickCounter = 0;
         return;
     }
-    if (static_cast<uint32_t>(nowUs - m.lastStepUs) >= m.stepIntervalUs) {
-        m.lastStepUs = nowUs;
-        digitalWrite(m.stepPin, HIGH);
+
+    uint32_t ticks = isrTickCounter + 1;
+    if (ticks >= isrStepPeriodTicks) {
+        isrTickCounter = 0;
+
+        digitalWrite(M1_DIR_PIN, isrM1Dir);
+        digitalWrite(M2_DIR_PIN, isrM2Dir);
+
+        digitalWrite(M1_STEP_PIN, HIGH);
+        digitalWrite(M2_STEP_PIN, HIGH);
         delayMicroseconds(STEP_PULSE_US);
-        digitalWrite(m.stepPin, LOW);
-        m.stepCount++;
+        digitalWrite(M1_STEP_PIN, LOW);
+        digitalWrite(M2_STEP_PIN, LOW);
+    } else {
+        isrTickCounter = ticks;
+    }
+}
+
+void setMotorsRpm(float signedRpm) {
+    float clamped = constrain(signedRpm, -MAX_RPM, MAX_RPM);
+    currentRpm = clamped;
+
+    if (!motorsArmed || robotFallen || fabsf(clamped) < MIN_ACTIVE_RPM) {
+        portENTER_CRITICAL(&timerMux);
+        isrMotorActive = false;
+        isrStepPeriodTicks = 0;
+        portEXIT_CRITICAL(&timerMux);
+        currentRpm = 0.0f;
+        return;
+    }
+
+    bool forward = (clamped >= 0.0f);
+    if (INVERT_DRIVE_DIRECTION) {
+        forward = !forward;
+    }
+
+    // M2 direction is the complement of M1 direction
+    const uint8_t m1Dir = forward ? M1_FORWARD_LEVEL : !M1_FORWARD_LEVEL;
+    const uint8_t m2Dir = forward ? M2_FORWARD_LEVEL : !M2_FORWARD_LEVEL;
+
+    const float stepsPerSec = (fabsf(clamped) * static_cast<float>(STEPS_PER_REV)) / 60.0f;
+    uint32_t ticks = static_cast<uint32_t>(static_cast<float>(STEP_ISR_FREQ_HZ) / stepsPerSec + 0.5f);
+    if (ticks < 2) {
+        ticks = 2; // Cap at 10 kHz max step rate
+    }
+
+    portENTER_CRITICAL(&timerMux);
+    isrM1Dir = m1Dir;
+    isrM2Dir = m2Dir;
+    isrStepPeriodTicks = ticks;
+    isrMotorActive = true;
+    portEXIT_CRITICAL(&timerMux);
+}
+
+// ============================================================================
+// Raw Wire I2C Helpers for MPU6500 (WHO_AM_I = 0x70)
+// ============================================================================
+bool mpuWriteByte(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(reg);
+    Wire.write(val);
+    return Wire.endTransmission(true) == 0;
+}
+
+bool mpuReadBytes(uint8_t reg, uint8_t count, uint8_t* buf) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) {
+        return false;
+    }
+    const uint8_t received = Wire.requestFrom(MPU_ADDR, count, static_cast<uint8_t>(true));
+    if (received != count) {
+        return false;
+    }
+    for (uint8_t i = 0; i < count; i++) {
+        buf[i] = Wire.read();
+    }
+    return true;
+}
+
+bool initMPU6500() {
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    Wire.setClock(I2C_CLOCK_HZ);
+    Wire.setTimeOut(20);
+
+    uint8_t whoAmI = 0;
+    if (!mpuReadBytes(MPU_REG_WHO_AM_I, 1, &whoAmI)) {
+        Serial.println("[MPU6500] ERROR: I2C read WHO_AM_I failed on SDA=33, SCL=32 @ 0x68.");
+        return false;
+    }
+    Serial.printf("[MPU6500] WHO_AM_I = 0x%02X ", whoAmI);
+    if (whoAmI == 0x70) {
+        Serial.println("(MPU6500 detected)");
+    } else if (whoAmI == 0x68) {
+        Serial.println("(MPU6050 detected)");
+    } else {
+        Serial.println("(Unexpected ID, continuing with register init)");
+    }
+
+    // Wake up and use PLL with X-axis gyro reference
+    if (!mpuWriteByte(MPU_REG_PWR_MGMT_1, 0x01)) {
+        Serial.println("[MPU6500] ERROR: Failed to wake sensor (PWR_MGMT_1).");
+        return false;
+    }
+    delay(50);
+
+    // DLPF_CFG = 3 (~44 Hz accel, ~42 Hz gyro) to reject stepper vibration
+    mpuWriteByte(MPU_REG_CONFIG, 0x03);
+    // Sample rate = 1000 / (1 + 4) = 200 Hz
+    mpuWriteByte(MPU_REG_SMPLRT_DIV, 0x04);
+    // Gyro full scale = +-500 deg/s (FS_SEL = 1 -> 0x08)
+    mpuWriteByte(MPU_REG_GYRO_CONFIG, 0x08);
+    // Accel full scale = +-2g (AFS_SEL = 0 -> 0x00)
+    mpuWriteByte(MPU_REG_ACCEL_CONFIG, 0x00);
+
+    delay(20);
+    return true;
+}
+
+bool readMPU6500(float& accelPitchDeg, float& gyroPitchDegS) {
+    uint8_t buf[14];
+    if (!mpuReadBytes(MPU_REG_ACCEL_XOUT_H, 14, buf)) {
+        return false;
+    }
+
+    const int16_t axRaw = static_cast<int16_t>((buf[0] << 8) | buf[1]);
+    // buf[2..3] = ayRaw (unused for pitch)
+    const int16_t azRaw = static_cast<int16_t>((buf[4] << 8) | buf[5]);
+    // buf[6..7] = tempRaw
+    // buf[8..9] = gxRaw
+    const int16_t gyRaw = static_cast<int16_t>((buf[10] << 8) | buf[11]);
+    // buf[12..13] = gzRaw
+
+    const float ax = static_cast<float>(axRaw) / ACCEL_SCALE_LSB_PER_G;
+    const float az = static_cast<float>(azRaw) / ACCEL_SCALE_LSB_PER_G;
+
+    // 1st accel column (ax) is forward face axis; az is vertical
+    accelPitchDeg = static_cast<float>(ACCEL_PITCH_SIGN) * atan2f(-ax, az) * RAD_TO_DEG;
+
+    // 2nd gyro column (gy) is pitch rate
+    const float gy = static_cast<float>(gyRaw) / GYRO_SCALE_LSB_PER_DEGS;
+    gyroPitchDegS = static_cast<float>(GYRO_PITCH_SIGN) * (gy - gyroYOffsetDegS);
+
+    return true;
+}
+
+void calibrateGyroY() {
+    Serial.println("[CAL] Calibrating Gyro Y bias (keep robot still)...");
+    constexpr int SAMPLES = 200;
+    float sumGy = 0.0f;
+    float sumAccelAngle = 0.0f;
+    int valid = 0;
+
+    gyroYOffsetDegS = 0.0f;
+    for (int i = 0; i < SAMPLES; i++) {
+        uint8_t buf[14];
+        if (mpuReadBytes(MPU_REG_ACCEL_XOUT_H, 14, buf)) {
+            const int16_t axRaw = static_cast<int16_t>((buf[0] << 8) | buf[1]);
+            const int16_t azRaw = static_cast<int16_t>((buf[4] << 8) | buf[5]);
+            const int16_t gyRaw = static_cast<int16_t>((buf[10] << 8) | buf[11]);
+
+            const float ax = static_cast<float>(axRaw) / ACCEL_SCALE_LSB_PER_G;
+            const float az = static_cast<float>(azRaw) / ACCEL_SCALE_LSB_PER_G;
+            const float gy = static_cast<float>(gyRaw) / GYRO_SCALE_LSB_PER_DEGS;
+
+            sumAccelAngle += static_cast<float>(ACCEL_PITCH_SIGN) * atan2f(-ax, az) * RAD_TO_DEG;
+            sumGy += gy;
+            valid++;
+        }
+        delay(5);
+    }
+
+    if (valid > 0) {
+        gyroYOffsetDegS = sumGy / static_cast<float>(valid);
+        const float initAngle = sumAccelAngle / static_cast<float>(valid);
+        kalman.reset(initAngle);
+        Serial.printf("[CAL] Done. GyroY offset = %.3f deg/s | Init angle = %.2f deg\n",
+                      gyroYOffsetDegS, initAngle);
+    } else {
+        Serial.println("[CAL] WARNING: No valid samples during calibration.");
     }
 }
 
 // ============================================================================
-// Arduino Entry Points
+// Serial Live-Tuning & Commands
+// ============================================================================
+void printHelp() {
+    Serial.println("\n--- Self-Balancing Robot Commands ---");
+    Serial.println("  p<val> : Set Kp   (e.g. p3.5)");
+    Serial.println("  i<val> : Set Ki   (e.g. i0.4)");
+    Serial.println("  d<val> : Set Kd   (e.g. d0.15)");
+    Serial.println("  t<val> : Set Target Angle in deg (e.g. t0.5)");
+    Serial.println("  z      : Zero target angle to current Kalman angle");
+    Serial.println("  c      : Re-calibrate gyro bias (hold still)");
+    Serial.println("  s      : Toggle motor arm/stop");
+    Serial.println("  h      : Print this help");
+    Serial.printf("Current: Kp=%.3f Ki=%.3f Kd=%.3f Target=%.2f deg Armed=%s\n\n",
+                  kp, ki, kd, targetAngle, motorsArmed ? "YES" : "NO");
+}
+
+void handleSerial() {
+    static String cmdBuf;
+    while (Serial.available() > 0) {
+        char ch = static_cast<char>(Serial.read());
+        if (ch == '\r') {
+            continue;
+        }
+        if (ch == '\n') {
+            cmdBuf.trim();
+            if (cmdBuf.length() > 0) {
+                const char key = tolower(cmdBuf.charAt(0));
+                const float val = cmdBuf.substring(1).toFloat();
+                switch (key) {
+                    case 'p':
+                        kp = val;
+                        Serial.printf("[PID] Kp = %.3f\n", kp);
+                        break;
+                    case 'i':
+                        ki = val;
+                        pidIntegral = 0.0f;
+                        Serial.printf("[PID] Ki = %.3f (integral reset)\n", ki);
+                        break;
+                    case 'd':
+                        kd = val;
+                        Serial.printf("[PID] Kd = %.3f\n", kd);
+                        break;
+                    case 't':
+                        targetAngle = val;
+                        Serial.printf("[PID] Target Angle = %.2f deg\n", targetAngle);
+                        break;
+                    case 'z':
+                        targetAngle = kalman.angle;
+                        pidIntegral = 0.0f;
+                        Serial.printf("[PID] Zeroed Target Angle = %.2f deg\n", targetAngle);
+                        break;
+                    case 'c':
+                        setMotorsRpm(0.0f);
+                        calibrateGyroY();
+                        pidIntegral = 0.0f;
+                        break;
+                    case 's':
+                        motorsArmed = !motorsArmed;
+                        if (!motorsArmed) {
+                            setMotorsRpm(0.0f);
+                            pidIntegral = 0.0f;
+                        }
+                        Serial.printf("[SAFETY] Motors %s\n", motorsArmed ? "ARMED" : "STOPPED");
+                        break;
+                    case 'h':
+                        printHelp();
+                        break;
+                    default:
+                        Serial.printf("[CMD] Unknown '%s'. Type 'h' for help.\n", cmdBuf.c_str());
+                        break;
+                }
+            }
+            cmdBuf = "";
+        } else {
+            cmdBuf += ch;
+        }
+    }
+}
+
+// ============================================================================
+// Setup & Main Control Loop
 // ============================================================================
 void setup() {
     Serial.begin(115200);
+    delay(200);
+    Serial.println("\n==========================================");
+    Serial.println("  BaBot Self-Balancing Robot (ESP32)");
+    Serial.println("==========================================");
 
     pinMode(M1_STEP_PIN, OUTPUT);
     pinMode(M1_DIR_PIN, OUTPUT);
-    pinMode(M3_STEP_PIN, OUTPUT);
-    pinMode(M3_DIR_PIN, OUTPUT);
-
+    pinMode(M2_STEP_PIN, OUTPUT);
+    pinMode(M2_DIR_PIN, OUTPUT);
     digitalWrite(M1_STEP_PIN, LOW);
-    digitalWrite(M3_STEP_PIN, LOW);
+    digitalWrite(M2_STEP_PIN, LOW);
+    digitalWrite(M1_DIR_PIN, M1_FORWARD_LEVEL);
+    digitalWrite(M2_DIR_PIN, M2_FORWARD_LEVEL);
 
-    applyDirection(motor1);
-    applyDirection(motor3);
-    updateMotorTiming(motor1);
-    updateMotorTiming(motor3);
+    mpuReady = initMPU6500();
+    if (mpuReady) {
+        calibrateGyroY();
+    } else {
+        motorsArmed = false;
+        Serial.println("[SAFETY] MPU6500 not ready; motors disarmed.");
+    }
 
-    delay(500);
+    // Configure ESP32 Hardware Timer (1 MHz base clock, alarm every 50 us = 20 kHz)
+    stepTimer = timerBegin(1000000);
+    timerAttachInterrupt(stepTimer, &onStepTimer);
+    timerAlarm(stepTimer, 1000000UL / STEP_ISR_FREQ_HZ, true, 0);
+
     printHelp();
 }
 
 void loop() {
-    processSerialInput();
+    handleSerial();
 
-    uint32_t nowUs = micros();
-    stepMotorIfDue(motor1, nowUs);
-    stepMotorIfDue(motor3, nowUs);
+    static uint32_t lastLoopUs = micros();
+    static uint32_t lastTelemetryMs = millis();
+
+    const uint32_t nowUs = micros();
+    if (nowUs - lastLoopUs < LOOP_INTERVAL_US) {
+        return;
+    }
+
+    const float dt = static_cast<float>(nowUs - lastLoopUs) * 1e-6f;
+    lastLoopUs = nowUs;
+
+    if (!mpuReady) {
+        setMotorsRpm(0.0f);
+        return;
+    }
+
+    float accelAngleDeg = 0.0f;
+    float gyroRateDegS  = 0.0f;
+    if (!readMPU6500(accelAngleDeg, gyroRateDegS)) {
+        setMotorsRpm(0.0f);
+        return;
+    }
+
+    const float filteredAngle = kalman.update(accelAngleDeg, gyroRateDegS, dt);
+    const float error = targetAngle - filteredAngle;
+
+    // Fall detection & auto-rearm safety
+    if (fabsf(error) > FALL_ANGLE_DEG) {
+        if (!robotFallen) {
+            robotFallen = true;
+            pidIntegral = 0.0f;
+            setMotorsRpm(0.0f);
+            Serial.println("[SAFETY] Fall detected (>45 deg)! Motors stopped.");
+        }
+    } else if (robotFallen && fabsf(error) < REARM_ANGLE_DEG) {
+        robotFallen = false;
+        pidIntegral = 0.0f;
+        Serial.println("[SAFETY] Robot upright; re-armed.");
+    }
+
+    if (motorsArmed && !robotFallen) {
+        // PID with anti-windup and derivative on gyro rate (avoids setpoint kick)
+        pidIntegral += error * dt;
+        if (ki > 0.0f) {
+            const float maxIntegral = MAX_RPM / ki;
+            pidIntegral = constrain(pidIntegral, -maxIntegral, maxIntegral);
+        } else {
+            pidIntegral = 0.0f;
+        }
+
+        const float outputRpm = (kp * error) + (ki * pidIntegral) - (kd * kalman.rate);
+        setMotorsRpm(outputRpm);
+    } else {
+        setMotorsRpm(0.0f);
+    }
+
+    const uint32_t nowMs = millis();
+    if (nowMs - lastTelemetryMs >= TELEMETRY_MS) {
+        lastTelemetryMs = nowMs;
+        Serial.printf("Ang:%6.2f | Acc:%6.2f | GyroY:%6.2f | Err:%6.2f | RPM:%6.2f | %s\n",
+                      filteredAngle, accelAngleDeg, kalman.rate, error, currentRpm,
+                      robotFallen ? "FALLEN" : (motorsArmed ? "RUN" : "STOP"));
+    }
 }
