@@ -31,7 +31,7 @@ constexpr uint8_t  STEP_PULSE_US      = 5;     // Step pulse width (us) for A498
 // Flip INVERT_DRIVE_DIRECTION if the robot drives away from a lean instead of into it.
 constexpr uint8_t  M1_FORWARD_LEVEL       = HIGH;
 constexpr uint8_t  M2_FORWARD_LEVEL       = (M1_FORWARD_LEVEL == HIGH) ? LOW : HIGH;
-constexpr bool     INVERT_DRIVE_DIRECTION = false;
+constexpr bool     INVERT_DRIVE_DIRECTION = true;
 
 // ============================================================================
 // MPU6500 Configuration (WHO_AM_I = 0x70 @ 0x68)
@@ -70,7 +70,7 @@ constexpr float    REARM_ANGLE_DEG    = 5.0f;  // Must be within +-5 deg to auto
 // Default PID gains (tune via Serial: p<val>, i<val>, d<val>, t<val>)
 float kp          = 3.0f;
 float ki          = 0.0f;
-float kd          = 0.12f;
+float kd          = 0.01f;
 float targetAngle = 0.0f; // Upright setpoint (deg); press 'z' while holding upright to zero
 
 // ============================================================================
