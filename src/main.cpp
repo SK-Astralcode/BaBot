@@ -22,7 +22,7 @@ constexpr uint8_t  MICROSTEPPING      = 16;     // MS1/MS2/MS3 powered (HIGH) ->
                                                // Change to 16 if MS1/MS2/MS3 are pulled HIGH
 constexpr uint32_t STEPS_PER_REV      = BASE_STEPS_PER_REV * MICROSTEPPING;
 
-constexpr float    MAX_RPM            = 60.0f; // Current motor speed cap (RPM)
+constexpr float    MAX_RPM            = 90.0f; // Current motor speed cap (RPM)
 constexpr float    MIN_ACTIVE_RPM     = 0.5f;  // Deadband below which motors hold still
 constexpr uint8_t  STEP_PULSE_US      = 5;     // Step pulse width (us) for A4988/DRV8825
 
@@ -69,8 +69,8 @@ constexpr float    REARM_ANGLE_DEG    = 5.0f;  // Must be within +-5 deg to auto
 
 // Default PID gains (tune via Serial: p<val>, i<val>, d<val>, t<val>)
 float kp          = 3.0f;
-float ki          = 0.0f;
 float kd          = 0.01f;
+float ki          = 0.0f;
 float targetAngle = 0.0f; // Upright setpoint (deg); press 'z' while holding upright to zero
 
 // ============================================================================
@@ -133,10 +133,24 @@ float gyroYOffsetDegS = 0.0f;
 float pidIntegral     = 0.0f;
 float currentRpm      = 0.0f;
 
-bool motorsArmed      = true;
-bool robotFallen      = false;
-bool mpuReady         = false;
-bool telemetryEnabled = false; // Default OFF so Serial input is clean; toggle with 'v'
+enum TelemetryMode : uint8_t {
+    LOG_OFF     = 0,
+    LOG_INPLACE = 1,
+    LOG_SCROLL  = 2
+};
+
+const char* telemetryModeName(TelemetryMode mode) {
+    switch (mode) {
+        case LOG_INPLACE: return "IN-PLACE";
+        case LOG_SCROLL:  return "SCROLL";
+        default:          return "OFF";
+    }
+}
+
+bool motorsArmed          = true;
+bool robotFallen          = false;
+bool mpuReady             = false;
+TelemetryMode telemetryMode = LOG_OFF; // Default OFF; press 'v' to cycle OFF -> IN-PLACE -> SCROLL
 
 // Stepper ISR state (shared with 20 kHz hardware timer)
 volatile bool     isrMotorActive   = false;
@@ -353,11 +367,11 @@ void printHelp() {
     Serial.println("  z      : Zero target angle to current Kalman angle");
     Serial.println("  c      : Re-calibrate gyro bias (hold still)");
     Serial.println("  s      : Toggle motor arm/stop");
-    Serial.println("  v      : Toggle continuous telemetry logging ON/OFF");
+    Serial.println("  v      : Cycle telemetry logging (OFF -> IN-PLACE -> SCROLL), or v0/v1/v2");
     Serial.println("  h      : Print this help");
     Serial.printf("Current: Kp=%.3f Ki=%.3f Kd=%.3f Target=%.2f deg Angle=%.2f deg Armed=%s Log=%s\n\n",
                   kp, ki, kd, targetAngle, kalman.angle,
-                  motorsArmed ? "YES" : "NO", telemetryEnabled ? "ON" : "OFF");
+                  motorsArmed ? "YES" : "NO", telemetryModeName(telemetryMode));
 }
 
 void handleSerial() {
@@ -367,8 +381,12 @@ void handleSerial() {
         if (ch == '\n' || ch == '\r') {
             cmdBuf.trim();
             if (cmdBuf.length() > 0) {
+                if (telemetryMode == LOG_INPLACE) {
+                    Serial.println(); // Keep command output on a fresh line below in-place status
+                }
                 const char key = tolower(cmdBuf.charAt(0));
-                const float val = cmdBuf.substring(1).toFloat();
+                const String arg = cmdBuf.substring(1);
+                const float val = arg.toFloat();
                 switch (key) {
                     case 'p':
                         kp = val;
@@ -406,8 +424,12 @@ void handleSerial() {
                         Serial.printf("[SAFETY] Motors %s\n", motorsArmed ? "ARMED" : "STOPPED");
                         break;
                     case 'v':
-                        telemetryEnabled = !telemetryEnabled;
-                        Serial.printf("[LOG] Continuous telemetry %s\n", telemetryEnabled ? "ON" : "OFF");
+                        if (arg.length() > 0 && arg.charAt(0) >= '0' && arg.charAt(0) <= '2') {
+                            telemetryMode = static_cast<TelemetryMode>(arg.charAt(0) - '0');
+                        } else {
+                            telemetryMode = static_cast<TelemetryMode>((static_cast<uint8_t>(telemetryMode) + 1) % 3);
+                        }
+                        Serial.printf("[LOG] Mode = %s\n", telemetryModeName(telemetryMode));
                         break;
                     case 'h':
                         printHelp();
@@ -519,10 +541,15 @@ void loop() {
     }
 
     const uint32_t nowMs = millis();
-    if (telemetryEnabled && (nowMs - lastTelemetryMs >= TELEMETRY_MS)) {
+    if (telemetryMode != LOG_OFF && (nowMs - lastTelemetryMs >= TELEMETRY_MS)) {
         lastTelemetryMs = nowMs;
-        Serial.printf("Ang:%6.2f | Acc:%6.2f | GyroY:%6.2f | Err:%6.2f | RPM:%6.2f | %s\n",
-                      filteredAngle, accelAngleDeg, kalman.rate, error, currentRpm,
-                      robotFallen ? "FALLEN" : (motorsArmed ? "RUN" : "STOP"));
+        const char* stateStr = robotFallen ? "FALLEN" : (motorsArmed ? "RUN" : "STOP");
+        if (telemetryMode == LOG_INPLACE) {
+            Serial.printf("\r\033[Kt=%7.2fs | Ang:%6.2f | Acc:%6.2f | GyroY:%6.2f | Err:%6.2f | RPM:%6.2f | %s",
+                          nowMs / 1000.0f, filteredAngle, accelAngleDeg, kalman.rate, error, currentRpm, stateStr);
+        } else {
+            Serial.printf("t=%7.2fs | Ang:%6.2f | Acc:%6.2f | GyroY:%6.2f | Err:%6.2f | RPM:%6.2f | %s\n",
+                          nowMs / 1000.0f, filteredAngle, accelAngleDeg, kalman.rate, error, currentRpm, stateStr);
+        }
     }
 }
