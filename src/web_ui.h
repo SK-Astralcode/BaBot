@@ -6,7 +6,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>BaBot Control</title>
 <style>
   :root {
@@ -24,7 +24,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
   input { user-select: text; -webkit-user-select: text; }
   html, body {
-    margin: 0; padding: 0; height: 100%;
+    margin: 0; padding: 0; width: 100%; height: 100dvh;
     background: radial-gradient(circle at top, #131d31 0%, var(--bg) 70%);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -32,9 +32,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     touch-action: manipulation;
   }
   .app {
-    width: 100%; max-width: 920px; height: 100%; margin: 0 auto;
-    padding: 10px 14px;
-    display: flex; flex-direction: column; gap: 10px;
+    width: 100%; height: 100dvh; margin: 0 auto;
+    padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    display: flex; flex-direction: column; gap: 8px;
   }
 
   /* Compact Landscape Top Bar */
@@ -93,9 +93,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   }
   .dpad {
     display: grid;
-    grid-template-columns: repeat(3, clamp(68px, 19vh, 88px));
-    grid-template-rows: repeat(3, clamp(68px, 19vh, 88px));
-    gap: 10px;
+    grid-template-columns: repeat(3, clamp(54px, 19dvh, 92px));
+    grid-template-rows: repeat(3, clamp(54px, 19dvh, 92px));
+    gap: clamp(6px, 1.8dvh, 12px);
   }
   .btn-dir {
     border: 1px solid #283854;
@@ -207,11 +207,18 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   }
   .apply-btn:active { transform: scale(0.97); }
 
-  /* Fallback if opened in portrait */
-  @media (max-aspect-ratio: 1/1) {
-    #ctrlView { flex-direction: column; }
+  /* Auto-adapt when phone is held in Portrait vs Landscape */
+  @media (orientation: portrait) {
+    #ctrlView { flex-direction: column; gap: 10px; }
+    .dpad {
+      grid-template-columns: repeat(3, clamp(72px, 22vw, 96px));
+      grid-template-rows: repeat(3, clamp(72px, 22vw, 96px));
+      gap: 10px;
+    }
+    .right-panel { flex: 1; }
+    .controls { grid-template-columns: 1fr 1fr; grid-template-rows: auto auto; }
     .cfg-scroll { grid-template-columns: 1fr; }
-    .tabs { width: 170px; }
+    .tabs { width: 175px; }
   }
 </style>
 </head>

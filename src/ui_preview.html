@@ -24,18 +24,34 @@
     background: #05080f;
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex; align-items: center; justify-content: center;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
   }
-  /* Phone Landscape Frame for PC Preview */
+  .preview-bar {
+    display: flex; align-items: center; gap: 10px; font-size: 0.78rem; color: var(--muted);
+  }
+  .rot-btn {
+    background: #182336; border: 1px solid #293956; color: var(--text);
+    padding: 5px 12px; border-radius: 8px; font-size: 0.76rem; font-weight: 700; cursor: pointer;
+  }
+  .rot-btn:hover { border-color: var(--accent); }
+  /* Phone Landscape / Portrait Frame for PC Preview */
   .phone-frame {
-    width: min(860px, 98vw);
-    height: min(410px, 94vh);
+    width: min(860px, 96vw);
+    height: min(410px, 86vh);
     border-radius: 26px;
     border: 2px solid #26354d;
     background: radial-gradient(circle at top, #131d31 0%, var(--bg) 70%);
     box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
     overflow: hidden;
+    transition: width .25s ease, height .25s ease;
   }
+  .phone-frame.portrait {
+    width: min(410px, 94vw);
+    height: min(760px, 86vh);
+  }
+  .phone-frame.portrait #ctrlView { flex-direction: column; }
+  .phone-frame.portrait .cfg-scroll { grid-template-columns: 1fr; }
+  .phone-frame.portrait .tabs { width: 175px; }
   .app {
     width: 100%; height: 100%;
     padding: 10px 14px;
@@ -209,7 +225,11 @@
 </style>
 </head>
 <body>
-<div class="phone-frame">
+<div class="preview-bar">
+  <span>PC Preview</span>
+  <button id="rotBtn" class="rot-btn">Rotate: Landscape</button>
+</div>
+<div id="phoneFrame" class="phone-frame">
   <div class="app">
     <header class="topbar">
       <div class="brand">
@@ -388,6 +408,13 @@
 
   const tabCtrl = document.getElementById('tabCtrl');
   const tabCfg = document.getElementById('tabCfg');
+  const rotBtn = document.getElementById('rotBtn');
+  const phoneFrame = document.getElementById('phoneFrame');
+
+  rotBtn.addEventListener('click', () => {
+    const isPortrait = phoneFrame.classList.toggle('portrait');
+    rotBtn.textContent = isPortrait ? 'Rotate: Portrait' : 'Rotate: Landscape';
+  });
   const ctrlView = document.getElementById('ctrlView');
   const cfgView = document.getElementById('cfgView');
   const applyCfgBtn = document.getElementById('applyCfgBtn');
