@@ -25,7 +25,7 @@ constexpr uint16_t BASE_STEPS_PER_REV = 200;   // 1.8 deg/step stepper motor
 constexpr uint8_t  MICROSTEPPING      = 16;    // MS1/MS2/MS3 connected to 3.3V (HIGH) -> 1/16 step
 constexpr uint32_t STEPS_PER_REV      = BASE_STEPS_PER_REV * MICROSTEPPING;
 
-constexpr float    MAX_RPM            = 60.0f; // Current motor speed cap (RPM)
+float    maxRpm             = 60.0f; // Current motor speed cap (RPM)
 constexpr float    MIN_ACTIVE_RPM     = 0.5f;  // Deadband below which motors hold still
 constexpr uint8_t  STEP_PULSE_US      = 5;     // Step pulse width (us) for A4988/DRV8825
 
@@ -42,8 +42,8 @@ constexpr bool     INVERT_DRIVE_DIRECTION = false;
 constexpr const char* WIFI_AP_SSID     = "BaBot-AP";
 constexpr const char* WIFI_AP_PASS     = "babot1234"; // Min 8 chars for WPA2
 constexpr uint32_t    CMD_TIMEOUT_MS   = 450;         // Failsafe stop if no heartbeat
-constexpr float       DRIVE_LEAN_DEG   = 2.0f;        // Forward/Backward lean angle offset
-constexpr float       TURN_DIFF_RPM    = 15.0f;       // Differential RPM for Left/Right turn
+float                 driveLeanDeg     = 2.0f;        // Forward/Backward lean angle offset
+float                 turnDiffRpmLimit = 15.0f;       // Differential RPM for Left/Right turn
 constexpr uint32_t    WS_TELEMETRY_MS  = 150;         // Web UI telemetry rate (~6.6 Hz)
 
 // ============================================================================
@@ -259,8 +259,8 @@ uint32_t rpmToTicks(float absRpm) {
 }
 
 void setMotorsDifferentialRpm(float m1SignedRpm, float m2SignedRpm) {
-    const float m1Clamped = constrain(m1SignedRpm, -MAX_RPM, MAX_RPM);
-    const float m2Clamped = constrain(m2SignedRpm, -MAX_RPM, MAX_RPM);
+    const float m1Clamped = constrain(m1SignedRpm, -maxRpm, maxRpm);
+    const float m2Clamped = constrain(m2SignedRpm, -maxRpm, maxRpm);
     currentRpm = (m1Clamped + m2Clamped) * 0.5f;
 
     if (!motorsArmed || robotFallen) {
@@ -453,20 +453,20 @@ void handleRemoteCommand(const String& cmd) {
 
     if (cmd == "F") {
         driveCmd         = CMD_FWD;
-        driveAngleOffset = DRIVE_LEAN_DEG;
+        driveAngleOffset = driveLeanDeg;
         turnDiffRpm      = 0.0f;
     } else if (cmd == "B") {
         driveCmd         = CMD_BACK;
-        driveAngleOffset = -DRIVE_LEAN_DEG;
+        driveAngleOffset = -driveLeanDeg;
         turnDiffRpm      = 0.0f;
     } else if (cmd == "L") {
         driveCmd         = CMD_LEFT;
         driveAngleOffset = 0.0f;
-        turnDiffRpm      = -TURN_DIFF_RPM;
+        turnDiffRpm      = -turnDiffRpmLimit;
     } else if (cmd == "R") {
         driveCmd         = CMD_RIGHT;
         driveAngleOffset = 0.0f;
-        turnDiffRpm      = TURN_DIFF_RPM;
+        turnDiffRpm      = turnDiffRpmLimit;
     } else if (cmd == "S") {
         applyDriveStop();
     } else if (cmd == "HOLD_ON") {
@@ -485,6 +485,41 @@ void handleRemoteCommand(const String& cmd) {
         targetAngle = kalman.angle;
         pidIntegral = 0.0f;
         latchCurrentPosition();
+    } else if (cmd.startsWith("CFG:")) {
+        float v[9];
+        int start = 4;
+        int idx = 0;
+        while (idx < 9 && start <= static_cast<int>(cmd.length())) {
+            int comma = cmd.indexOf(',', start);
+            String tok = (comma < 0) ? cmd.substring(start) : cmd.substring(start, comma);
+            v[idx++] = tok.toFloat();
+            if (comma < 0) break;
+            start = comma + 1;
+        }
+        if (idx == 9) {
+            kp               = v[0];
+            ki               = v[1];
+            kd               = v[2];
+            targetAngle      = v[3];
+            posKp            = v[4];
+            posKd            = v[5];
+            maxRpm           = constrain(v[6], 5.0f, 200.0f);
+            driveLeanDeg     = constrain(v[7], 0.2f, 10.0f);
+            turnDiffRpmLimit = constrain(v[8], 1.0f, 60.0f);
+            pidIntegral      = 0.0f;
+            Serial.printf("[WS-CFG] Kp=%.3f Ki=%.3f Kd=%.3f Tgt=%.2f PosKp=%.4f PosKd=%.4f MaxRPM=%.1f\n",
+                          kp, ki, kd, targetAngle, posKp, posKd, maxRpm);
+        }
+    } else if (cmd.startsWith("PID:")) {
+        const int c1 = cmd.indexOf(',', 4);
+        const int c2 = (c1 > 0) ? cmd.indexOf(',', c1 + 1) : -1;
+        if (c1 > 0 && c2 > c1) {
+            kp = cmd.substring(4, c1).toFloat();
+            ki = cmd.substring(c1 + 1, c2).toFloat();
+            kd = cmd.substring(c2 + 1).toFloat();
+            pidIntegral = 0.0f;
+            Serial.printf("[WS-PID] Kp=%.3f Ki=%.3f Kd=%.3f\n", kp, ki, kd);
+        }
     }
 }
 
@@ -749,7 +784,7 @@ void loop() {
     if (motorsArmed && !robotFallen) {
         pidIntegral += error * dt;
         if (ki > 0.0f) {
-            const float maxIntegral = MAX_RPM / ki;
+            const float maxIntegral = maxRpm / ki;
             pidIntegral = constrain(pidIntegral, -maxIntegral, maxIntegral);
         } else {
             pidIntegral = 0.0f;
@@ -781,11 +816,15 @@ void loop() {
     if (nowMs - lastWsMs >= WS_TELEMETRY_MS) {
         lastWsMs = nowMs;
         if (wsServer.connectedClients() > 0) {
-            char json[128];
+            char json[256];
             snprintf(json, sizeof(json),
-                     "{\"a\":%.2f,\"r\":%.1f,\"p\":%.0f,\"h\":%d,\"m\":%d,\"s\":\"%s\"}",
+                     "{\"a\":%.2f,\"r\":%.1f,\"p\":%.0f,\"h\":%d,\"m\":%d,\"s\":\"%s\","
+                     "\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f,\"ta\":%.2f,\"pk\":%.4f,\"pd\":%.4f,"
+                     "\"mr\":%.1f,\"dl\":%.1f,\"tr\":%.1f}",
                      filteredAngle, currentRpm, posSteps - targetSteps,
-                     positionHoldEnabled ? 1 : 0, motorsArmed ? 1 : 0, stateStr);
+                     positionHoldEnabled ? 1 : 0, motorsArmed ? 1 : 0, stateStr,
+                     kp, ki, kd, targetAngle, posKp, posKd,
+                     maxRpm, driveLeanDeg, turnDiffRpmLimit);
             wsServer.broadcastTXT(json);
         }
     }
