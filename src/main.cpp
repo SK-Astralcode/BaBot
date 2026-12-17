@@ -25,7 +25,7 @@ constexpr uint16_t BASE_STEPS_PER_REV = 200;   // 1.8 deg/step stepper motor
 constexpr uint8_t  MICROSTEPPING      = 16;    // MS1/MS2/MS3 connected to 3.3V (HIGH) -> 1/16 step
 constexpr uint32_t STEPS_PER_REV      = BASE_STEPS_PER_REV * MICROSTEPPING;
 
-float    maxRpm             = 60.0f; // Current motor speed cap (RPM)
+float    maxRpm             = 300.0f; // Current motor speed cap (RPM)
 constexpr float    MIN_ACTIVE_RPM     = 0.5f;  // Deadband below which motors hold still
 constexpr uint8_t  STEP_PULSE_US      = 5;     // Step pulse width (us) for A4988/DRV8825
 
